@@ -117,7 +117,7 @@ class MainActivity : Activity() {
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, MicService::class.java.name))
             .processNameSuffix("mic")
             .daemon(false)
-            .version(2)
+            .version(10)
         Shizuku.bindUserService(args, conn)
     }
 

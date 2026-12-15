@@ -8,6 +8,7 @@ import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Binder
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -16,23 +17,31 @@ import java.lang.reflect.InvocationTargetException
 import java.nio.ByteOrder
 import kotlin.system.exitProcess
 
+private class Variant(val name: String, val presets: IntArray, val channelMask: Int, val rate: Int)
+
+// MIC, CAMCORDER, VOICE_RECOGNITION, VOICE_COMMUNICATION, UNPROCESSED, VOICE_PERFORMANCE
+private val ALL_PRESETS = intArrayOf(1, 5, 6, 7, 9, 10)
+
+// Enable() tries these in order until Android accepts one.
+private val VARIANTS = listOf(
+    Variant("all-presets/mono/48k", ALL_PRESETS, AudioFormat.CHANNEL_IN_MONO, 48000),
+    Variant("mic-only/mono/48k", intArrayOf(1), AudioFormat.CHANNEL_IN_MONO, 48000),
+    Variant("all-presets/stereo/48k", ALL_PRESETS, AudioFormat.CHANNEL_IN_STEREO, 48000),
+    Variant("mic-only/mono/16k", intArrayOf(1), AudioFormat.CHANNEL_IN_MONO, 16000),
+    Variant("mic-only/stereo/44.1k", intArrayOf(1), AudioFormat.CHANNEL_IN_STEREO, 44100),
+)
+
 /**
- * Runs inside the Shizuku user-service process (uid 2000 / shell), which holds
- * MODIFY_AUDIO_ROUTING. It registers a hidden AudioPolicy with a loopback
- * RECORDER mix that matches every microphone capture preset, then writes the
- * decoded mp3 into the AudioTrack that the policy hands back. Any app that
- * records from the mic receives that audio instead of the real microphone.
+ * Runs inside the Shizuku user-service process (shell uid). Registers a hidden
+ * AudioPolicy with a loopback recorder mix matching mic capture presets, then
+ * feeds decoded audio into the AudioTrack the policy returns.
  */
 class MicService() : IMicService.Stub() {
 
-    // Shizuku may instantiate with a Context
     constructor(@Suppress("UNUSED_PARAMETER") context: Context) : this()
 
     companion object {
         const val TAG = "MicInject"
-        const val RATE = 48000
-        // MIC, CAMCORDER, VOICE_RECOGNITION, VOICE_COMMUNICATION, UNPROCESSED, VOICE_PERFORMANCE
-        val PRESETS = intArrayOf(1, 5, 6, 7, 9, 10)
         const val MAX_SECONDS = 20 * 60
     }
 
@@ -48,19 +57,24 @@ class MicService() : IMicService.Stub() {
 
     @Synchronized
     override fun enable(): String {
-        val token = android.os.Binder.clearCallingIdentity()
-        return try { enableInner() } finally { android.os.Binder.restoreCallingIdentity(token) }
-    }
-
-    private fun enableInner(): String {
         if (track != null) return ""
-        return try {
-            doEnable(); ""
-        } catch (t: Throwable) {
-            Log.e(TAG, "enable failed", t)
-            cleanup()
-            val r = root(t)
-            "${r.javaClass.simpleName}: ${r.message}\n" + logTail()
+        val token = Binder.clearCallingIdentity()
+        try {
+            val errors = StringBuilder()
+            for (v in VARIANTS) {
+                try {
+                    doEnable(v)
+                    Log.i(TAG, "enabled with variant ${v.name}")
+                    return ""
+                } catch (t: Throwable) {
+                    Log.e(TAG, "variant ${v.name} failed", t)
+                    errors.append(v.name).append(" -> ").append(root(t).message).append('\n')
+                    cleanup()
+                }
+            }
+            return errors.toString() + "--- system log ---\n" + logTail()
+        } finally {
+            Binder.restoreCallingIdentity(token)
         }
     }
 
@@ -71,18 +85,22 @@ class MicService() : IMicService.Stub() {
         stopFlag = false
         worker = Thread {
             try {
-                val pcm = decode(fd)
+                val rate = t.sampleRate
+                val chans = maxOf(1, t.channelCount)
+                val pcm = decode(fd, rate)
                 t.play()
-                val chunk = ShortArray(2048)
+                val frames = 2048
+                val chunk = ShortArray(frames * chans)
                 do {
                     var pos = 0
                     while (pos < pcm.size && !stopFlag) {
-                        val n = minOf(chunk.size, pcm.size - pos)
+                        val n = minOf(frames, pcm.size - pos)
                         val v = volume
                         for (i in 0 until n) {
-                            chunk[i] = (pcm[pos + i] * v).toInt().coerceIn(-32768, 32767).toShort()
+                            val s = (pcm[pos + i] * v).toInt().coerceIn(-32768, 32767).toShort()
+                            for (c in 0 until chans) chunk[i * chans + c] = s
                         }
-                        t.write(chunk, 0, n)
+                        t.write(chunk, 0, n * chans)
                         pos += n
                     }
                 } while (loop && !stopFlag)
@@ -114,7 +132,7 @@ class MicService() : IMicService.Stub() {
 
     // ------------------------------------------------------ policy plumbing
 
-    private fun doEnable() {
+    private fun doEnable(v: Variant) {
         try { HiddenApiBypass.addHiddenApiExemptions("") } catch (_: Throwable) {}
         val ctx = systemContext()
 
@@ -125,12 +143,11 @@ class MicService() : IMicService.Stub() {
         val polCls = Class.forName("android.media.audiopolicy.AudioPolicy")
         val polBCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
 
-        // Rule: match every mic-type capture preset
         val ruleConst = ruleCls.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
         val ruleB = ruleBCls.getConstructor().newInstance()
         val addMixRule = ruleBCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
         var added = 0
-        for (p in PRESETS) {
+        for (p in v.presets) {
             val attrs = presetAttrs(p) ?: continue
             try { addMixRule.invoke(ruleB, ruleConst, attrs); added++ } catch (_: Throwable) {}
         }
@@ -138,8 +155,8 @@ class MicService() : IMicService.Stub() {
         val rule = ruleBCls.getMethod("build").invoke(ruleB)
 
         val format = AudioFormat.Builder()
-            .setSampleRate(RATE)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .setSampleRate(v.rate)
+            .setChannelMask(v.channelMask)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
             .build()
 
@@ -162,8 +179,9 @@ class MicService() : IMicService.Stub() {
         policy = pol
         audioManager = am
 
-        track = polCls.getMethod("createAudioTrackSource", mixCls).invoke(pol, mix) as AudioTrack?
-            ?: throw IllegalStateException("createAudioTrackSource returned null (mixType=${mixCls.getMethod("getMixType").invoke(mix)}, routeFlags=${mixCls.getMethod("getRouteFlags").invoke(mix)})")
+        val t = polCls.getMethod("createAudioTrackSource", mixCls).invoke(pol, mix) as AudioTrack?
+            ?: throw IllegalStateException("createAudioTrackSource returned null")
+        track = t
     }
 
     private fun cleanup() {
@@ -209,9 +227,18 @@ class MicService() : IMicService.Stub() {
         b.build()
     } catch (_: Throwable) { null }
 
+    /** Last few system-log lines that mention the audio policy, submix or permissions. */
     private fun logTail(): String = try {
-        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "400", "-s", "AudioPolicy", "AudioTrack", "AudioService"))
-        p.inputStream.bufferedReader().readLines().takeLast(10).joinToString("\n")
+        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "2000"))
+        val keys = listOf("audioservice", "audiopolicy", "apm_", "submix", "permission denial", "permission denied", "registeraudiopolicy")
+        p.inputStream.bufferedReader().readLines()
+            .filter { l ->
+                val x = l.lowercase()
+                keys.any { x.contains(it) } && !x.contains("volumetric")
+            }
+            .takeLast(14)
+            .joinToString("\n") { it.take(170) }
+            .ifEmpty { "(no matching log lines)" }
     } catch (t: Throwable) { "(no log: $t)" }
 
     private fun root(t: Throwable): Throwable =
@@ -219,8 +246,8 @@ class MicService() : IMicService.Stub() {
 
     // ------------------------------------------------------------- decoding
 
-    /** Decodes any Android-supported audio file to 48 kHz mono 16-bit PCM. */
-    private fun decode(pfd: ParcelFileDescriptor): ShortArray {
+    /** Decodes any Android-supported audio file to mono 16-bit PCM at outRate. */
+    private fun decode(pfd: ParcelFileDescriptor, outRate: Int): ShortArray {
         val ex = MediaExtractor()
         ex.setDataSource(pfd.fileDescriptor)
         var idx = -1
@@ -284,14 +311,14 @@ class MicService() : IMicService.Stub() {
             }
         }
         codec.stop(); codec.release(); ex.release()
-        return resample(buf, n, srcRate)
+        return resample(buf, n, srcRate, outRate)
     }
 
-    private fun resample(src: ShortArray, n: Int, from: Int): ShortArray {
-        if (from == RATE) return src.copyOf(n)
-        val outLen = (n.toLong() * RATE / from).toInt()
+    private fun resample(src: ShortArray, n: Int, from: Int, to: Int): ShortArray {
+        if (from == to) return src.copyOf(n)
+        val outLen = (n.toLong() * to / from).toInt()
         val out = ShortArray(outLen)
-        val step = from.toDouble() / RATE
+        val step = from.toDouble() / to
         for (i in 0 until outLen) {
             val pos = i * step
             val i0 = pos.toInt()
