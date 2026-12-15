@@ -96,6 +96,10 @@ class MicService() : IMicService.Stub() {
         return ""
     }
 
+    override fun playPath(path: String, loop: Boolean): String = try {
+        play(ParcelFileDescriptor.open(java.io.File(path), ParcelFileDescriptor.MODE_READ_ONLY), loop)
+    } catch (t: Throwable) { "Can't open $path: ${t.message}" }
+
     override fun stop() = haltWorker()
 
     override fun setVolume(volume: Float) { this.volume = volume.coerceIn(0f, 2f) }

@@ -9,4 +9,5 @@ interface IMicService {
     void stop() = 3;
     void setVolume(float volume) = 4;
     void disable() = 5;
+    String playPath(String path, boolean loop) = 6;
 }

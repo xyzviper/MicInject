@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -63,6 +64,16 @@ class MainActivity : Activity() {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"
             }, REQ_PICK)
         }
+        val pathBox = EditText(this).apply {
+            hint = "/sdcard/Download/clip.mp3"
+            setText("/sdcard/Download/")
+            setSingleLine()
+            root.addView(this)
+        }
+        button("3b. Play from path above") {
+            val path = pathBox.text.toString().trim()
+            bg { svc!!.playPath(path, loopBox.isChecked) }
+        }
         button("Stop") { bg { svc!!.stop(); "" } }
         root.addView(TextView(this).apply { text = "Volume" })
         root.addView(SeekBar(this).apply {
@@ -106,7 +117,7 @@ class MainActivity : Activity() {
         val args = Shizuku.UserServiceArgs(ComponentName(packageName, MicService::class.java.name))
             .processNameSuffix("mic")
             .daemon(false)
-            .version(1)
+            .version(2)
         Shizuku.bindUserService(args, conn)
     }
 
