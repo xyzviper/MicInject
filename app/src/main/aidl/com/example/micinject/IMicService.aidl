@@ -4,10 +4,9 @@ interface IMicService {
     // Required by Shizuku UserService
     void destroy() = 16777114;
 
-    // Each returns "" on success, otherwise an error message
-    String enable();
-    String play(in ParcelFileDescriptor fd, boolean loop);
-    void stop();
-    void setVolume(float volume);
-    void disable();
+    String enable() = 1;
+    String play(in ParcelFileDescriptor fd, boolean loop) = 2;
+    void stop() = 3;
+    void setVolume(float volume) = 4;
+    void disable() = 5;
 }
