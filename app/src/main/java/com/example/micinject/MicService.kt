@@ -48,6 +48,11 @@ class MicService() : IMicService.Stub() {
 
     @Synchronized
     override fun enable(): String {
+        val token = android.os.Binder.clearCallingIdentity()
+        return try { enableInner() } finally { android.os.Binder.restoreCallingIdentity(token) }
+    }
+
+    private fun enableInner(): String {
         if (track != null) return ""
         return try {
             doEnable(); ""
@@ -55,7 +60,7 @@ class MicService() : IMicService.Stub() {
             Log.e(TAG, "enable failed", t)
             cleanup()
             val r = root(t)
-            "${r.javaClass.simpleName}: ${r.message}"
+            "${r.javaClass.simpleName}: ${r.message}\n" + logTail()
         }
     }
 
@@ -153,7 +158,8 @@ class MicService() : IMicService.Stub() {
         policy = pol
         audioManager = am
 
-        track = polCls.getMethod("createAudioTrackSource", mixCls).invoke(pol, mix) as AudioTrack
+        track = polCls.getMethod("createAudioTrackSource", mixCls).invoke(pol, mix) as AudioTrack?
+            ?: throw IllegalStateException("createAudioTrackSource returned null (mixType=${mixCls.getMethod("getMixType").invoke(mix)}, routeFlags=${mixCls.getMethod("getRouteFlags").invoke(mix)})")
     }
 
     private fun cleanup() {
@@ -198,6 +204,11 @@ class MicService() : IMicService.Stub() {
         }
         b.build()
     } catch (_: Throwable) { null }
+
+    private fun logTail(): String = try {
+        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "400", "-s", "AudioPolicy", "AudioTrack", "AudioService"))
+        p.inputStream.bufferedReader().readLines().takeLast(10).joinToString("\n")
+    } catch (t: Throwable) { "(no log: $t)" }
 
     private fun root(t: Throwable): Throwable =
         if (t is InvocationTargetException && t.cause != null) root(t.cause!!) else t
