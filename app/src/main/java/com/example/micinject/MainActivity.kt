@@ -2,6 +2,8 @@ package com.example.micinject
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -11,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
@@ -34,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var soundsView: TextView
     private lateinit var loopBox: CheckBox
+    private lateinit var notifView: TextView
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -75,7 +79,10 @@ class MainActivity : Activity() {
         soundsView = TextView(this)
         root.addView(soundsView)
         button("Clear sound list") { SoundStore.clear(this); refreshList(); pokeService() }
-        button("Show notification") { pokeService() }
+        notifView = TextView(this)
+        root.addView(notifView)
+        button("Show notification (pop-up)") { ensureNotifications(); pokeService(show = true) }
+        button("Notification settings") { openNotifSettings() }
         button("Hide notification") { stopService(Intent(this, SoundboardService::class.java)) }
 
         loopBox = CheckBox(this).apply {
@@ -127,18 +134,14 @@ class MainActivity : Activity() {
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permResult)
 
-        // Android 13+ needs permission to show notifications
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
-        }
-        pokeService()   // notification appears as soon as the app starts
+        ensureNotifications()            // permission prompt (Android 13+) or a settings hint
+        pokeService(show = true)         // the notification pops up as soon as the app starts
     }
 
     override fun onResume() {
         super.onResume()
         refreshList()
+        updateNotifStatus()
     }
 
     override fun onDestroy() {
@@ -150,13 +153,66 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIF) pokeService()
+        if (requestCode == REQ_NOTIF) {
+            if (notifManager().areNotificationsEnabled()) {
+                pokeService(show = true)
+            } else {
+                showSettingsDialog("Notifications are blocked, so the soundboard can't show. Turn them on in settings.")
+            }
+            updateNotifStatus()
+        }
     }
 
-    private fun pokeService() {
+    private fun pokeService(show: Boolean = false) {
         startForegroundService(
-            Intent(this, SoundboardService::class.java).setAction(SoundboardService.ACT_REFRESH)
+            Intent(this, SoundboardService::class.java)
+                .setAction(if (show) SoundboardService.ACT_SHOW else SoundboardService.ACT_REFRESH)
         )
+    }
+
+    private fun notifManager() = getSystemService(NotificationManager::class.java)
+
+    /** Asks for notification permission like any push app: system prompt on Android 13+, settings otherwise. */
+    private fun ensureNotifications() {
+        if (notifManager().areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        } else {
+            showSettingsDialog("Notifications are turned off for MicInject. Turn them on so the soundboard can show.")
+        }
+    }
+
+    private fun showSettingsDialog(message: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Turn on notifications")
+            .setMessage(message)
+            .setPositiveButton("Open settings") { _, _ -> openNotifSettings() }
+            .setNegativeButton("Not now", null)
+            .show()
+    }
+
+    private fun openNotifSettings() {
+        val ch = notifManager().getNotificationChannel(SoundboardService.CHANNEL)
+        val i = if (ch != null) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_CHANNEL_ID, SoundboardService.CHANNEL)
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        }
+        startActivity(i.putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+    }
+
+    private fun updateNotifStatus() {
+        val nm = notifManager()
+        val ch = nm.getNotificationChannel(SoundboardService.CHANNEL)
+        notifView.text = when {
+            !nm.areNotificationsEnabled() -> "Notifications: OFF – tap Notification settings"
+            ch != null && ch.importance < NotificationManager.IMPORTANCE_HIGH ->
+                "Notifications: on, but the pop-up banner is off – set the channel to Urgent in Notification settings"
+            else -> "Notifications: on · pop-up banner: on"
+        }
     }
 
     private fun refreshList() {

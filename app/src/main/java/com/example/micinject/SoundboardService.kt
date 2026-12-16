@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -26,13 +27,16 @@ import java.util.concurrent.Executors
 class SoundboardService : Service() {
 
     companion object {
-        const val CHANNEL = "board"
+        const val CHANNEL = "board_push"   // new id: the old quiet channel can't be upgraded in place
+        const val OLD_CHANNEL = "board"
         const val NOTIF_ID = 1
         const val ACT_REFRESH = "com.example.micinject.REFRESH"
         const val ACT_PLAY = "com.example.micinject.PLAY"
         const val ACT_STOP = "com.example.micinject.STOP"
         const val ACT_NEXT = "com.example.micinject.NEXT"
         const val ACT_PREV = "com.example.micinject.PREV"
+        const val ACT_SHOW = "com.example.micinject.SHOW"          // re-post with a pop-up banner
+        const val ACT_RESTORE = "com.example.micinject.RESTORE"    // fired when the notification is swiped away
         const val EXTRA_INDEX = "index"
         const val SLOTS = 6
     }
@@ -42,9 +46,12 @@ class SoundboardService : Service() {
     @Volatile private var page = 0
     @Volatile private var status = "Starting…"
     @Volatile private var nowPlaying: String? = null
+    @Volatile private var alertNext = false   // true = the next post pops up as a banner
     @Volatile private var pollToken = 0
     private val main = Handler(Looper.getMainLooper())
     private val io: ExecutorService = Executors.newSingleThreadExecutor()
+    private val pre: ExecutorService = Executors.newSingleThreadExecutor()   // preloading never blocks a tap
+    private val preloaded: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet<String>())
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, b: IBinder) {
@@ -56,6 +63,7 @@ class SoundboardService : Service() {
                     if (e.isEmpty()) "Ready – tap a sound"
                     else "Mic error: " + e.lineSequence().first().take(90)
                 )
+                if (e.isEmpty()) preloadAll()
             }
         }
 
@@ -63,6 +71,7 @@ class SoundboardService : Service() {
             helper = null
             binding = false
             nowPlaying = null
+            preloaded.clear()
             setStatus("Helper disconnected")
         }
     }
@@ -72,6 +81,7 @@ class SoundboardService : Service() {
         helper = null
         binding = false
         nowPlaying = null
+        preloaded.clear()
         setStatus("Shizuku stopped – restart it")
     }
     private val onPerm = Shizuku.OnRequestPermissionResultListener { _, r ->
@@ -82,8 +92,16 @@ class SoundboardService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(CHANNEL, "Soundboard", NotificationManager.IMPORTANCE_LOW)
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.deleteNotificationChannel(OLD_CHANNEL)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "Soundboard", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Soundboard controls with a pop-up banner"
+                setSound(null, null)            // banner without any sound
+                enableVibration(false)
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
         )
         startForeground(NOTIF_ID, build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         Shizuku.addBinderReceivedListenerSticky(onBinder)
@@ -100,7 +118,9 @@ class SoundboardService : Service() {
             ACT_STOP -> stopPlayback()
             ACT_NEXT -> { page = (page + 1) % pages; refresh() }
             ACT_PREV -> { page = (page - 1 + pages) % pages; refresh() }
-            else -> { connect(); refresh() }
+            ACT_SHOW -> { alertNext = true; refresh(); connect(); preloadAll() }
+            ACT_RESTORE -> refresh()        // user swiped it away: put it back
+            else -> { connect(); refresh(); preloadAll() }
         }
         return START_STICKY
     }
@@ -114,6 +134,7 @@ class SoundboardService : Service() {
         Shizuku.removeRequestPermissionResultListener(onPerm)
         try { Shizuku.unbindUserService(Helper.args(this), conn, false) } catch (_: Throwable) {}
         io.shutdownNow()
+        pre.shutdownNow()
         super.onDestroy()
     }
 
@@ -135,28 +156,52 @@ class SoundboardService : Service() {
         if (h == null) { connect(); setStatus("Connecting… tap again in a moment"); return }
         val token = ++pollToken
         nowPlaying = s.name
-        setStatus("Starting…")
+        refresh()
         io.execute {
             try {
-                val e = h.enable()
-                if (e.isNotEmpty()) {
-                    nowPlaying = null
-                    setStatus("Mic error: " + e.lineSequence().first().take(90))
-                    return@execute
+                val key = s.uri.toString()
+                val loop = SoundStore.loop(this)
+
+                fun openAndPlay(): String =
+                    contentResolver.openFileDescriptor(s.uri, "r")?.use { h.playKeyed(key, it, loop) }
+                        ?: "Can't open the file"
+
+                var err = ""
+                // Fast path: one call, audio already decoded inside the helper
+                if (!h.playCached(key, loop)) {
+                    err = openAndPlay()
+                    if (err == "Virtual mic not enabled") {
+                        val e = h.enable()
+                        err = if (e.isNotEmpty()) "Mic error: " + e.lineSequence().first().take(90) else openAndPlay()
+                    }
                 }
-                val r = contentResolver.openFileDescriptor(s.uri, "r")?.use {
-                    h.play(it, SoundStore.loop(this))
-                } ?: "Can't open the file"
-                if (r.isNotEmpty()) {
+                if (err.isNotEmpty()) {
                     nowPlaying = null
-                    setStatus("Error: " + r.take(90))
+                    setStatus("Error: " + err.take(90))
                 } else {
                     setStatus("Playing")
                     poll(token)
+                    preloadAll()
                 }
             } catch (t: Throwable) {
                 nowPlaying = null
                 setStatus("Failed: " + t.toString().take(90))
+            }
+        }
+    }
+
+    /** Decodes every sound in the list inside the helper, so tapping one starts with no delay. */
+    private fun preloadAll() {
+        val h = helper ?: return
+        val sounds = SoundStore.load(this)
+        pre.execute {
+            for (s in sounds) {
+                val key = s.uri.toString()
+                if (key in preloaded) continue
+                try {
+                    val r = contentResolver.openFileDescriptor(s.uri, "r")?.use { h.preload(key, it) } ?: continue
+                    if (r.isEmpty()) preloaded.add(key)
+                } catch (_: Throwable) {}
             }
         }
     }
@@ -244,16 +289,23 @@ class SoundboardService : Service() {
             this, 20, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
 
-        return Notification.Builder(this, CHANNEL)
+        val alert = alertNext
+        alertNext = false
+        val b = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setStyle(Notification.DecoratedCustomViewStyle())
             .setCustomContentView(small)
             .setCustomBigContentView(big)
             .setContentIntent(open)
+            .setDeleteIntent(pi(ACT_RESTORE, 13))
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!alert)       // banner only when we ask for it, never on status updates
             .setShowWhen(false)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .build()
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return b.build()
     }
 }

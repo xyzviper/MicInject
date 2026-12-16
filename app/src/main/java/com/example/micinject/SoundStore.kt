@@ -9,7 +9,7 @@ import rikka.shizuku.Shizuku
 
 /** Shared Shizuku helper arguments. Raise VERSION after every update so a fresh helper starts. */
 object Helper {
-    const val VERSION = 20
+    const val VERSION = 21
 
     fun args(ctx: Context): Shizuku.UserServiceArgs =
         Shizuku.UserServiceArgs(ComponentName(ctx.packageName, MicService::class.java.name))

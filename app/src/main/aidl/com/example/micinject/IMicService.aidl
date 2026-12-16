@@ -12,4 +12,10 @@ interface IMicService {
     String playPath(String path, boolean loop) = 6;
     String diag() = 7;
     boolean isPlaying() = 8;
+
+    // Low-latency playback
+    String playKeyed(String key, in ParcelFileDescriptor fd, boolean loop) = 9;
+    String preload(String key, in ParcelFileDescriptor fd) = 10;
+    void clearCache() = 11;
+    boolean playCached(String key, boolean loop) = 12;
 }
