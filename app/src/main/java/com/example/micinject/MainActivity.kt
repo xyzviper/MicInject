@@ -1,13 +1,16 @@
 package com.example.micinject
 
+import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CheckBox
@@ -23,16 +26,19 @@ class MainActivity : Activity() {
     private companion object {
         const val REQ_PERM = 1
         const val REQ_PICK = 2
+        const val REQ_ADD = 3
+        const val REQ_NOTIF = 4
     }
 
     private var svc: IMicService? = null
     private lateinit var logView: TextView
+    private lateinit var soundsView: TextView
     private lateinit var loopBox: CheckBox
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             svc = IMicService.Stub.asInterface(binder)
-            log("Helper running as shell. Tap \"Enable virtual mic\".")
+            log("Helper running as shell.")
         }
         override fun onServiceDisconnected(name: ComponentName) {
             svc = null
@@ -56,10 +62,32 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
             root.addView(this, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+
         button("1. Connect to Shizuku") { connect() }
-        button("2. Enable virtual mic (replaces real mic)") { bg { svc!!.enable() } }
-        loopBox = CheckBox(this).apply { text = "Loop"; root.addView(this) }
-        button("3. Pick audio file & play") {
+        button("2. Add sounds to the notification") {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "audio/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            }, REQ_ADD)
+        }
+        soundsView = TextView(this)
+        root.addView(soundsView)
+        button("Clear sound list") { SoundStore.clear(this); refreshList(); pokeService() }
+        button("Show notification") { pokeService() }
+        button("Hide notification") { stopService(Intent(this, SoundboardService::class.java)) }
+
+        loopBox = CheckBox(this).apply {
+            text = "Loop sounds"
+            isChecked = SoundStore.loop(this@MainActivity)
+            setOnCheckedChangeListener { _, checked -> SoundStore.setLoop(this@MainActivity, checked) }
+            root.addView(this)
+        }
+
+        root.addView(TextView(this).apply { text = "\nManual controls" })
+        button("Enable virtual mic (replaces real mic)") { bg { svc!!.enable() } }
+        button("Pick one file & play") {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*"
             }, REQ_PICK)
@@ -70,7 +98,7 @@ class MainActivity : Activity() {
             setSingleLine()
             root.addView(this)
         }
-        button("3b. Play from path above") {
+        button("Play from path above") {
             val path = pathBox.text.toString().trim()
             bg { svc!!.playPath(path, loopBox.isChecked) }
         }
@@ -85,13 +113,32 @@ class MainActivity : Activity() {
             })
         })
         button("Disable virtual mic (restore real mic)") { bg { svc!!.disable(); "" } }
+        button("Diagnose firmware") {
+            if (svc == null) log("Not connected. Tap Connect first.")
+            else Thread {
+                try { log(svc!!.diag()) } catch (t: Throwable) { log("Failed: $t") }
+            }.start()
+        }
         logView = TextView(this)
-        root.addView(ScrollView(this).apply { addView(logView) })
-        setContentView(root)
+        root.addView(logView)
+        setContentView(ScrollView(this).apply { addView(root) })
 
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permResult)
+
+        // Android 13+ needs permission to show notifications
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        }
+        pokeService()   // notification appears as soon as the app starts
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshList()
     }
 
     override fun onDestroy() {
@@ -99,6 +146,33 @@ class MainActivity : Activity() {
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permResult)
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF) pokeService()
+    }
+
+    private fun pokeService() {
+        startForegroundService(
+            Intent(this, SoundboardService::class.java).setAction(SoundboardService.ACT_REFRESH)
+        )
+    }
+
+    private fun refreshList() {
+        val s = SoundStore.load(this)
+        soundsView.text =
+            if (s.isEmpty()) "Sound list is empty."
+            else "Sounds in the notification (${s.size}):\n" +
+                s.mapIndexed { i, x -> "${i + 1}. ${x.name}" }.joinToString("\n")
+    }
+
+    private fun displayName(uri: Uri): String {
+        var n: String? = null
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) n = c.getString(0)
+        }
+        return (n ?: uri.lastPathSegment ?: "sound").substringBeforeLast('.')
     }
 
     private fun connect() {
@@ -114,25 +188,39 @@ class MainActivity : Activity() {
     }
 
     private fun bind() {
-        val args = Shizuku.UserServiceArgs(ComponentName(packageName, MicService::class.java.name))
-            .processNameSuffix("mic")
-            .daemon(false)
-            .version(10)
-        Shizuku.bindUserService(args, conn)
+        Shizuku.bindUserService(Helper.args(this), conn)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        val uri: Uri = data?.data ?: return
-        if (requestCode != REQ_PICK || resultCode != RESULT_OK) return
-        bg {
-            val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return@bg "Can't open file"
-            pfd.use { svc!!.play(it, loopBox.isChecked) }
+        if (resultCode != RESULT_OK || data == null) return
+        when (requestCode) {
+            REQ_PICK -> {
+                val uri = data.data ?: return
+                bg {
+                    contentResolver.openFileDescriptor(uri, "r")?.use { svc!!.play(it, loopBox.isChecked) }
+                        ?: "Can't open file"
+                }
+            }
+            REQ_ADD -> {
+                val uris = mutableListOf<Uri>()
+                data.clipData?.let { cd -> for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+                if (uris.isEmpty()) data.data?.let { uris.add(it) }
+                for (u in uris) {
+                    try {
+                        contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (_: Throwable) {}
+                    SoundStore.add(this, u, displayName(u))
+                }
+                refreshList()
+                pokeService()
+                log("Added ${uris.size} sound(s).")
+            }
         }
     }
 
-    /** Runs a service call off the UI thread and logs any error string / exception. */
+    /** Runs a helper call off the UI thread and logs any error string / exception. */
     private fun bg(block: () -> String) {
         if (svc == null) { log("Not connected. Tap Connect first."); return }
         Thread {

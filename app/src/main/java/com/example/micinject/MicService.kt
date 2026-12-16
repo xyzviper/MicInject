@@ -22,7 +22,7 @@ private class Variant(val name: String, val presets: IntArray, val channelMask: 
 // MIC, CAMCORDER, VOICE_RECOGNITION, VOICE_COMMUNICATION, UNPROCESSED, VOICE_PERFORMANCE
 private val ALL_PRESETS = intArrayOf(1, 5, 6, 7, 9, 10)
 
-// Enable() tries these in order until Android accepts one.
+// enable() tries these in order until Android accepts one.
 private val VARIANTS = listOf(
     Variant("all-presets/mono/48k", ALL_PRESETS, AudioFormat.CHANNEL_IN_MONO, 48000),
     Variant("mic-only/mono/48k", intArrayOf(1), AudioFormat.CHANNEL_IN_MONO, 48000),
@@ -50,7 +50,8 @@ class MicService() : IMicService.Stub() {
     private var track: AudioTrack? = null
     private var policyThread: HandlerThread? = null
     @Volatile private var volume = 1f
-    @Volatile private var stopFlag = false
+    @Volatile private var gen = 0          // bumped on every play/stop; a worker only runs while gen == its own id
+    @Volatile private var playing = false
     private var worker: Thread? = null
 
     // ---------------------------------------------------------------- AIDL
@@ -82,18 +83,20 @@ class MicService() : IMicService.Stub() {
     override fun play(fd: ParcelFileDescriptor, loop: Boolean): String {
         val t = track ?: run { fd.close(); return "Virtual mic not enabled" }
         haltWorker()
-        stopFlag = false
+        val my = ++gen
+        playing = true
         worker = Thread {
             try {
                 val rate = t.sampleRate
                 val chans = maxOf(1, t.channelCount)
                 val pcm = decode(fd, rate)
+                if (gen != my) return@Thread
                 t.play()
                 val frames = 2048
                 val chunk = ShortArray(frames * chans)
                 do {
                     var pos = 0
-                    while (pos < pcm.size && !stopFlag) {
+                    while (pos < pcm.size && gen == my) {
                         val n = minOf(frames, pcm.size - pos)
                         val v = volume
                         for (i in 0 until n) {
@@ -103,12 +106,17 @@ class MicService() : IMicService.Stub() {
                         t.write(chunk, 0, n * chans)
                         pos += n
                     }
-                } while (loop && !stopFlag)
+                } while (loop && gen == my)
             } catch (e: Throwable) {
                 Log.e(TAG, "playback failed", e)
             } finally {
                 try { fd.close() } catch (_: Throwable) {}
-                try { t.pause(); t.flush() } catch (_: Throwable) {}
+                synchronized(this@MicService) {
+                    if (gen == my) {
+                        playing = false
+                        try { t.stop() } catch (_: Throwable) {}   // lets the tail drain
+                    }
+                }
             }
         }.also { it.isDaemon = true; it.start() }
         return ""
@@ -120,6 +128,8 @@ class MicService() : IMicService.Stub() {
 
     override fun stop() = haltWorker()
 
+    override fun isPlaying(): Boolean = playing
+
     override fun setVolume(volume: Float) { this.volume = volume.coerceIn(0f, 2f) }
 
     @Synchronized
@@ -128,6 +138,26 @@ class MicService() : IMicService.Stub() {
     override fun destroy() {
         cleanup()
         exitProcess(0)
+    }
+
+    override fun diag(): String {
+        val cmds = listOf(
+            "getprop ro.product.model",
+            "getprop ro.build.version.release",
+            "dumpsys media.audio_policy | grep -i -E 'submix|hw module' | head -40",
+            "ls /vendor/lib64/hw /vendor/lib/hw /system/lib64/hw 2>/dev/null | grep -i -E 'submix|audio'",
+            "ls /vendor/etc /odm/etc /system/etc 2>/dev/null | grep -i audio_policy"
+        )
+        val sb = StringBuilder()
+        for (c in cmds) {
+            sb.append("$ ").append(c).append('\n')
+            try {
+                val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", c))
+                sb.append(p.inputStream.bufferedReader().readText().take(1500))
+            } catch (t: Throwable) { sb.append(t.toString()) }
+            sb.append('\n')
+        }
+        return sb.toString()
     }
 
     // ------------------------------------------------------ policy plumbing
@@ -201,8 +231,10 @@ class MicService() : IMicService.Stub() {
         policyThread = null
     }
 
+    @Synchronized
     private fun haltWorker() {
-        stopFlag = true
+        gen++
+        playing = false
         try { track?.pause(); track?.flush() } catch (_: Throwable) {}
     }
 

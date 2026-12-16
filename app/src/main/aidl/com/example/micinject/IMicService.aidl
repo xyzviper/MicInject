@@ -10,4 +10,6 @@ interface IMicService {
     void setVolume(float volume) = 4;
     void disable() = 5;
     String playPath(String path, boolean loop) = 6;
+    String diag() = 7;
+    boolean isPlaying() = 8;
 }
